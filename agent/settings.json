@@ -1,8 +1,8 @@
 {
-  "lastChangelogVersion": "1.5.2",
+  "lastChangelogVersion": "1.8.0",
   "theme": "dark",
-  "defaultProvider": "open-webui",
-  "defaultModel": "deepseek/deepseek-flash",
+  "defaultProvider": "deepseek",
+  "defaultModel": "deepseek-v4-pro",
   "defaultThinkingLevel": "medium",
   "tuiMode": "regular",
   "terminal": {
@@ -11,7 +11,8 @@
   "modelThinkingLevels": {
     "anthropic/claude-fable-5-1": "medium",
     "anthropic/claude-fable-5": "medium",
-    "opencode-go/grok-4.6": "low"
+    "opencode-go/grok-4.6": "low",
+    "anthropic/claude-fable-5-2": "high"
   },
   "hideThinkingBlock": false
 }
