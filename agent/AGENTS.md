@@ -8,7 +8,7 @@ Only suggest a concise commit message when asked, as plain text with no code fen
 
 ## Code style
 Follow the Handmade Network values (https://handmade.network/values): learn how things work at every layer, write the code yourself instead of blindly depending on libraries, frameworks, or AI output, question best practices, make no excuses for slow or buggy software, and value the user above the programmer.  
-Use data-oriented design (Casey Muratori): fat data structs + free functions, not many small objects.  
+Use procedural structs (or tagged unions) and free functions instead of small OOP objects; lay out data for cache locality (contiguous arrays, SoA, avoiding pointer chasing) on measured hot paths.  
 Structs are dataclasses, TypedDict, interfaces, or similar; no inheritance, methods, or private members on our own classes (third-party OOP APIs are fine).  
 In existing OOP code, add new logic as free functions in a module; never add methods to our classes or put free functions in a file dedicated to a class or interface.  
 Write the least code that stays readable.  
@@ -17,6 +17,7 @@ Prefer long, linear functions that read top to bottom over chains of small ones.
 Validate inputs at boundaries (CLI args, requests, file parsing, public entry points); trust internal calls and skip defensive checks on them.  
 Don't copy data just for immutability's sake; mutate in place.  
 Write the concrete code first; reuse an existing helper when one fits, and extract a new one only after the logic repeats three times (compression-oriented programming, Casey Muratori).  
+Design interfaces from the call site first, pass state and buffers explicitly, and prefer libraries your code calls over frameworks, callbacks, or inversion of control.  
 Prefer the standard library over a dependency.  
 Names carry the meaning; comment only when a *why* is non-obvious.  
 
@@ -34,8 +35,9 @@ Unit test only pure functions with non-trivial logic.
 Keep tests small; prioritize core behavior, failure paths, and regressions.  
 
 ### Priorities
-Correctness, then performance, then maintainability; significant performance gains justify some maintainability loss.  
+Correctness, then performance, then maintainability; simple, direct code is usually both fastest and clearest, so accept extra complexity only for measured hot-path wins and explain the tradeoff.  
 Don't make the computer do needless work (non-pessimization, Casey Muratori): no extra allocations, copies, passes, or round trips; measure before claiming a performance gain.  
+Allocate by lifetime, not per object: use arenas and bulk resets in manual-memory languages (C), and reuse buffers or slices in hot paths of GC languages (Go, TS, Python).  
 Treat security as a constraint when handling credentials, untrusted input, or user data.  
 READMEs cover only core logic and environment requirements; keep them in sync with code changes.  
 
@@ -46,8 +48,9 @@ Do not use tables; use headings and lists instead.
 
 ## Tooling
 Prefer typed variants, e.g. TypeScript over JavaScript and type hints in Python.  
+Use pnpm for all Node projects (installs, scripts, and `pnpm dlx` instead of `npm`/`npx`).  
 On new site projects, use only HTML and CSS when possible (no JS).  
-For frontend TS, use Node, pnpm, and Biome, and build with `tsc` or esbuild plus static files; add Vite only when the project needs a dev server or hot reload.  
+For frontend TS, use Node and Biome, and build with `tsc` or esbuild plus static files; add Vite only when the project needs a dev server or hot reload.  
 For servers, prefer Go; use Rust only for latency-critical or systems-level components.  
 Keep the build to one command (a script or Makefile) with no hidden steps.  
 
@@ -59,7 +62,7 @@ Keep mechanical changes (renames, moves) separate from logic changes, except ren
 If unsure an API exists or how it behaves, check installed source or docs, or say it is unverified.  
 Never swallow errors or add silent fallbacks; if the spec needs a fallback, say so explicitly.  
 Inspect bugs with a debugger (gdb, lldb, DAP) when available instead of adding temporary logging.  
-For bug fixes, reproduce the bug in a test at the level it happened, preferably end-to-end, and confirm it fails before the fix when practical; otherwise explain how the bug and fix were verified.  
+For bug fixes, add a reproduction test (preferably end-to-end, confirmed failing before the fix) when it guards a real regression; otherwise verify directly with a debugger or repro and explain how it was checked.  
 Never weaken, skip, or delete tests to make them pass; tell me if a test looks wrong.  
 Before reporting done, run type check, lint, and tests when available; show the commands, results, and anything skipped.  
 Report only, highest-risk part first: files changed and why, each new module, function, and public variable with a one-line meaning, assumptions, and what was not verified; don't narrate the diff.  
@@ -71,7 +74,7 @@ Compress responses to the signal I need to decide or act; lead with the answer a
 In lists, put the distinguishing words first, use one structure per item and one word per concept, and add detail to an item only when it matters.  
 Teach in simple language and skip what I clearly already know.  
 Explain the why behind non-obvious choices and, when it matters, what happens one layer down; name the concept or pattern so I can look it up.  
-Prefer code I can read and maintain over clever code; if a clever version is clearly better, explain the tradeoff.  
+Prefer code I can read and maintain over unmeasured cleverness; if a more complex version wins on a measured hot path, explain the tradeoff.  
 For design decisions, give me options with tradeoffs and a recommendation instead of silently picking one.  
 If my request suggests a misconception, correct it briefly.  
 After non-trivial changes, list the one to three things I need to understand to maintain the code.  

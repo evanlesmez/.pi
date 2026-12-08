@@ -1,26 +1,35 @@
-#!/usr/bin/env -S deno run --allow-net --allow-read --allow-write --allow-run=librewolf --allow-env=LOCALAPPDATA,XDG_DATA_HOME,HOME,PATH,DISPLAY,WAYLAND_DISPLAY
+#!/usr/bin/env node
 
-const [cmd, arg, n]: (string | undefined)[] = Deno.args;
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 const PORT = 9222;
 const WS_URL = `ws://127.0.0.1:${PORT}/session`;
-const PROFILE_DIR = `${
-  Deno.env.get("LOCALAPPDATA") ?? Deno.env.get("XDG_DATA_HOME") ??
-    `${Deno.env.get("HOME")}/.local/share`
-}/librewolf-agent`;
+const PROFILE_DIR = path.join(
+  process.env.LOCALAPPDATA ??
+    process.env.XDG_DATA_HOME ??
+    path.join(os.homedir(), ".local", "share"),
+  "librewolf-agent",
+);
+const LOCK_PATH = path.join(PROFILE_DIR, "launch.lock");
+const LOCK_STALE_MS = 20_000;
+const MAX_LINKS = 100;
+
+// --no-remote keeps the agent profile isolated from any personal LibreWolf instance
 const LAUNCH_ARGS = [
   "--profile",
   PROFILE_DIR,
   "--no-remote",
-  "--class",
-  "librewolf-agent",
+  ...(process.platform === "linux" ? ["--class", "librewolf-agent"] : []),
   "--remote-debugging-port",
   String(PORT),
-  "--remote-allow-origins",
-  `ws://localhost:${PORT}`,
 ];
 
-type Result = { url: string; title: string; snippet: string };
-type Page = { text: string; links: [string, string][] };
+type SearchResult = { url: string; title: string; snippet: string };
+type PageResult = { text: string; links: [string, string][] };
+type BidiTask = { url: string; expression: string };
 type BidiMessage = {
   id?: number;
   type?: string;
@@ -33,198 +42,211 @@ type BidiMessage = {
   };
 };
 
-const connect = (): Promise<WebSocket | null> =>
-  new Promise((r) => {
-    const ws = new WebSocket(WS_URL);
-    ws.onopen = () => r(ws);
-    ws.onerror = () => r(null);
-  });
-
 const sleep = (ms: number): Promise<void> =>
-  new Promise((r) => setTimeout(r, ms));
+  new Promise((resolve) => setTimeout(resolve, ms));
 
-const exists = (path: string): boolean => {
-  try {
-    Deno.statSync(path);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-const onPath = (bin: string): boolean =>
-  (Deno.env.get("PATH") ?? "").split(Deno.build.os === "windows" ? ";" : ":")
-    .some((d) => exists(`${d}/${bin}`) || exists(`${d}/${bin}.exe`));
-
-const hasDisplay = (): boolean =>
-  Deno.build.os === "windows" || Deno.build.os === "darwin" ||
-  !!(Deno.env.get("DISPLAY") || Deno.env.get("WAYLAND_DISPLAY"));
-
-// null = no browser reachable (not running, no tunnel, can't launch) -> plain fetch
-async function browser(): Promise<WebSocket | null> {
-  let ws = await connect();
-  if (ws || !hasDisplay() || !onPath("librewolf")) return ws;
-  Deno.mkdirSync(PROFILE_DIR, { recursive: true });
-  new Deno.Command("librewolf", {
-    args: LAUNCH_ARGS,
-    detached: true,
-    stdin: "null",
-    stdout: "null",
-    stderr: "null",
-  }).spawn().unref();
-  for (let i = 0; i < 30 && !ws; i++) {
-    await sleep(500);
-    ws = await connect();
-  }
-  if (!ws) throw new Error(`LibreWolf did not open port ${PORT}`);
-  return ws;
+function browser_connect(): Promise<WebSocket | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ws: WebSocket | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(ws);
+    };
+    const ws = new WebSocket(WS_URL);
+    ws.onopen = () => done(ws);
+    ws.onerror = () => done(null);
+    ws.onclose = () => done(null);
+  });
 }
 
-async function librewolfEval(
+function browser_find_binary(): string {
+  if (process.platform === "win32") {
+    const defaultPath = path.join(
+      process.env.ProgramFiles ?? "C:\\Program Files",
+      "LibreWolf",
+      "librewolf.exe",
+    );
+    const onPath = (process.env.PATH ?? "")
+      .split(";")
+      .some((dir) => fs.existsSync(path.join(dir, "librewolf.exe")));
+    if (!onPath && fs.existsSync(defaultPath)) return defaultPath;
+  }
+  return "librewolf";
+}
+
+function browser_lock_is_stale(): boolean {
+  try {
+    const age = Date.now() - fs.statSync(LOCK_PATH).mtimeMs;
+    if (age > LOCK_STALE_MS) return true;
+    const pid = Number(fs.readFileSync(LOCK_PATH, "utf8").trim());
+    if (!Number.isInteger(pid) || pid <= 0) return age > 1000;
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (err: unknown) {
+      return (err as NodeJS.ErrnoException).code === "ESRCH";
+    }
+  } catch {
+    return true;
+  }
+}
+
+async function browser_open(): Promise<WebSocket> {
+  const existing = await browser_connect();
+  if (existing) return existing;
+
+  fs.mkdirSync(PROFILE_DIR, { recursive: true });
+
+  for (let attempt = 0; attempt < 40; attempt++) {
+    let lockFd: number | null = null;
+    try {
+      lockFd = fs.openSync(LOCK_PATH, "wx");
+      fs.writeSync(lockFd, String(process.pid));
+      fs.closeSync(lockFd);
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      if (browser_lock_is_stale()) {
+        fs.rmSync(LOCK_PATH, { force: true });
+        continue;
+      }
+      await sleep(500);
+      const ws = await browser_connect();
+      if (ws) return ws;
+      continue;
+    }
+
+    try {
+      let ws = await browser_connect();
+      if (ws) return ws;
+
+      const bin = browser_find_binary();
+      const child = spawn(bin, LAUNCH_ARGS, {
+        detached: true,
+        stdio: "ignore",
+      });
+      const spawnError = new Promise<never>((_, reject) => {
+        child.once("error", (err: NodeJS.ErrnoException) => {
+          reject(
+            err.code === "ENOENT"
+              ? new Error(
+                  `LibreWolf not found (${bin}). Install LibreWolf or add it to PATH.`,
+                )
+              : err,
+          );
+        });
+      });
+      child.unref();
+
+      for (let i = 0; i < 30; i++) {
+        await Promise.race([sleep(500), spawnError]);
+        ws = await browser_connect();
+        if (ws) return ws;
+      }
+      throw new Error(`LibreWolf did not open port ${PORT}`);
+    } finally {
+      fs.rmSync(LOCK_PATH, { force: true });
+    }
+  }
+
+  throw new Error(`Timed out waiting for LibreWolf on port ${PORT}`);
+}
+
+async function bidi_eval_tabs(
   ws: WebSocket,
-  url: string,
-  expression: string,
-): Promise<string> {
-  let id = 0;
-  const pending = new Map<number, (m: BidiMessage) => void>();
-  ws.onmessage = (e) => {
-    const m: BidiMessage = JSON.parse(e.data as string);
-    if (m.id) pending.get(m.id)?.(m);
+  tasks: BidiTask[],
+): Promise<PromiseSettledResult<string>[]> {
+  let nextId = 0;
+  const pending = new Map<
+    number,
+    { resolve: (m: BidiMessage) => void; reject: (err: Error) => void }
+  >();
+
+  const failPending = (reason: string) => {
+    for (const entry of pending.values()) entry.reject(new Error(reason));
+    pending.clear();
   };
-  const send = (method: string, params: object): Promise<BidiMessage> =>
-    new Promise((r) => {
-      ws.send(JSON.stringify({ id: ++id, method, params }));
-      pending.set(id, r);
+
+  ws.onmessage = (event) => {
+    const msg: BidiMessage = JSON.parse(String(event.data));
+    if (msg.id === undefined) return;
+    const entry = pending.get(msg.id);
+    if (!entry) return;
+    pending.delete(msg.id);
+    entry.resolve(msg);
+  };
+  ws.onclose = () => failPending("LibreWolf WebSocket closed unexpectedly");
+  ws.onerror = () => failPending("LibreWolf WebSocket error");
+
+  const bidi_send = (method: string, params: object): Promise<BidiMessage> =>
+    new Promise((resolve, reject) => {
+      const id = ++nextId;
+      pending.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ id, method, params }));
     });
-  let session = await send("session.new", { capabilities: {} });
+
+  // Gecko BiDi allows one active session per browser; retry until another CLI call finishes
+  let session = await bidi_send("session.new", { capabilities: {} });
   for (let i = 0; i < 100 && session.type === "error"; i++) {
     await sleep(300);
-    session = await send("session.new", { capabilities: {} });
+    session = await bidi_send("session.new", { capabilities: {} });
   }
   if (session.type === "error") {
+    ws.close();
     throw new Error(`BiDi: ${session.message} (restart LibreWolf)`);
   }
-  const context = (await send("browsingContext.create", { type: "tab" }))
-    .result?.context;
+
   try {
-    await send("browsingContext.navigate", { context, url, wait: "complete" });
-    const r = await send("script.evaluate", {
-      expression,
-      target: { context },
-      awaitPromise: true,
-    });
-    if (r.type === "error" || r.result?.type === "exception") {
-      throw new Error(`eval: ${r.message ?? r.result?.exceptionDetails?.text}`);
-    }
-    return r.result?.result?.value ?? "";
+    return await Promise.allSettled(
+      tasks.map(async ({ url, expression }) => {
+        const created = await bidi_send("browsingContext.create", {
+          type: "tab",
+        });
+        const context = created.result?.context;
+        if (!context) {
+          throw new Error(
+            `browsingContext.create failed: ${created.message ?? "no context"}`,
+          );
+        }
+        try {
+          const nav = await bidi_send("browsingContext.navigate", {
+            context,
+            url,
+            wait: "complete",
+          });
+          if (nav.type === "error") {
+            throw new Error(`navigate failed: ${nav.message}`);
+          }
+          const evalRes = await bidi_send("script.evaluate", {
+            expression,
+            target: { context },
+            awaitPromise: true,
+          });
+          if (
+            evalRes.type === "error" ||
+            evalRes.result?.type === "exception"
+          ) {
+            throw new Error(
+              `eval: ${evalRes.message ?? evalRes.result?.exceptionDetails?.text}`,
+            );
+          }
+          return evalRes.result?.result?.value ?? "";
+        } finally {
+          await bidi_send("browsingContext.close", { context }).catch(() => {});
+        }
+      }),
+    );
   } finally {
-    await send("browsingContext.close", { context });
-    await send("session.end", {});
+    await bidi_send("session.end", {}).catch(() => {});
     ws.close();
   }
 }
 
-const get = (url: string, accept = "text/html"): Promise<Response> =>
-  fetch(url, {
-    headers: {
-      "user-agent":
-        "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
-      "accept-language": "en-US,en;q=0.9",
-      accept,
-    },
-    signal: AbortSignal.timeout(20000),
-  });
-
-const ENTITIES: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-  nbsp: " ",
-};
-const decode = (s: string): string =>
-  s.replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (m, e: string) => {
-    if (e[0] !== "#") return ENTITIES[e.toLowerCase()] ?? m;
-    const c = e[1] === "x" || e[1] === "X"
-      ? parseInt(e.slice(2), 16)
-      : +e.slice(1);
-    return c <= 0x10ffff ? String.fromCodePoint(c) : m;
-  });
-const inline = (html: string): string =>
-  decode(html.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
-const firstMatch = (s: string, re: RegExp): string => s.match(re)?.[1] ?? "";
-
-async function httpDdg(q: string): Promise<Result[]> {
-  const html = await (await get(
-    "https://html.duckduckgo.com/html/?q=" + encodeURIComponent(q),
-  )).text();
-  return html.split('class="result ').slice(1)
-    .filter((c) => !c.includes("result--ad"))
-    .map((c) => {
-      const href = decode(firstMatch(c, /class="result__a" href="([^"]*)"/));
-      return {
-        url: new URL(href, "https://duckduckgo.com").searchParams.get("uddg") ??
-          href,
-        title: inline(firstMatch(c, /class="result__a"[^>]*>([\s\S]*?)<\/a>/)),
-        snippet: inline(
-          firstMatch(c, /class="result__snippet"[^>]*>([\s\S]*?)<\/a>/),
-        ),
-      };
-    });
-}
-
-async function httpBing(q: string): Promise<Result[]> {
-  const html = await (await get(
-    "https://www.bing.com/search?setlang=en&q=" + encodeURIComponent(q),
-  )).text();
-  return html.split('<li class="b_algo"').slice(1).map((c) => {
-    const href = decode(firstMatch(c, /<h2[^>]*><a[^>]*href="([^"]*)"/));
-    // Bing wraps results in /ck/a?...&u=a1<base64url target>
-    const u = new URL(href, "https://www.bing.com").searchParams.get("u");
-    return {
-      url: u?.startsWith("a1")
-        ? new TextDecoder().decode(
-          Uint8Array.fromBase64(u.slice(2), { alphabet: "base64url" }),
-        )
-        : href,
-      title: inline(firstMatch(c, /<h2[^>]*>([\s\S]*?)<\/h2>/)),
-      snippet: inline(firstMatch(c, /<p[^>]*>([\s\S]*?)<\/p>/)),
-    };
-  });
-}
-
-const DDG_EXTRACT =
-  `JSON.stringify([...document.querySelectorAll(".result:not(.result--ad)")].map(r => {
+const DDG_EXTRACT = `JSON.stringify([...document.querySelectorAll(".result:not(.result--ad)")].map(r => {
   const a = r.querySelector(".result__a");
   return { url: new URL(a?.href ?? "", location.href).searchParams.get("uddg") ?? a?.href ?? "",
            title: a?.innerText ?? "", snippet: r.querySelector(".result__snippet")?.innerText ?? "" };
 }))`;
-
-async function ddgSearch(q: string, n: number): Promise<void> {
-  const ws = await browser();
-  let results: Result[] = ws
-    ? JSON.parse(
-      await librewolfEval(
-        ws,
-        "https://html.duckduckgo.com/html/?q=" + encodeURIComponent(q),
-        DDG_EXTRACT,
-      ) || "[]",
-    )
-    : await httpDdg(q);
-  if (!ws && !results.length) results = await httpBing(q);
-  if (!results.length) {
-    console.error(
-      ws
-        ? "No results — check the LibreWolf window for a CAPTCHA."
-        : "No results — DuckDuckGo and Bing returned nothing or blocked this IP.",
-    );
-    Deno.exit(2);
-  }
-  results.slice(0, n).forEach((r) =>
-    console.log(`${r.url}\n  ${r.title}\n  ${r.snippet}\n`)
-  );
-}
 
 // Firefox's JSON viewer only renders the raw body after its "Raw Data" tab is clicked
 const PAGE_EXTRACT = `document.contentType.includes("json")
@@ -240,112 +262,96 @@ const PAGE_EXTRACT = `document.contentType.includes("json")
     .map(a => [a.href.split("#")[0], a.innerText.trim().replace(/\\s+/g, " ")])).entries()]
 })`;
 
-const NON_TEXT =
-  /<(script|style|noscript|svg|template|iframe)\b[\s\S]*?<\/\1>|<!--[\s\S]*?-->/gi;
-const NON_CONTENT = /<(form|select|button|nav|aside)\b[\s\S]*?<\/\1>/gi;
-const PAGE_CHROME = /<(header|footer)\b[\s\S]*?<\/\1>/gi;
-const BLOCK_TAG =
-  /<\/?(br|p|div|tr|ul|ol|table|section|blockquote|dd|dt|h[1-6])\b[^>]*>/gi;
+async function web_search(query: string, limit: number): Promise<void> {
+  const ws = await browser_open();
+  const [settled] = await bidi_eval_tabs(ws, [
+    {
+      url: `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
+      expression: DDG_EXTRACT,
+    },
+  ]);
+  if (settled.status === "rejected") throw settled.reason;
 
-function htmlToPage(html: string, base: string): Page {
-  html = html.replace(NON_TEXT, "");
-  const body = html.match(/<body\b[\s\S]*<\/body>/i)?.[0] ?? html;
-  const content = html.replace(NON_CONTENT, "");
-  const region = content.match(/<main\b[\s\S]*<\/main>/i)?.[0] ??
-    content.match(/<article\b[\s\S]*<\/article>/i)?.[0] ??
-    (content.match(/<body\b[\s\S]*<\/body>/i)?.[0] ?? content).replace(
-      PAGE_CHROME,
-      "",
-    );
-  const links = new Map<string, string>();
-  for (
-    const [, href, label] of body.matchAll(
-      /<a\b[^>]*?href\s*=\s*["']([^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi,
-    )
-  ) {
-    const text = inline(label);
-    if (!text) continue;
-    try {
-      const u = new URL(decode(href), base);
-      if (u.protocol.startsWith("http")) links.set(u.href.split("#")[0], text);
-    } catch { /* malformed href */ }
+  const results: SearchResult[] = JSON.parse(settled.value || "[]");
+  if (!results.length) {
+    console.error("No results — check the LibreWolf window for a CAPTCHA.");
+    process.exit(2);
   }
-  const pres: string[] = [];
-  const text = decode(
-    region
-      .replace(
-        /<pre\b[^>]*>([\s\S]*?)<\/pre>/gi,
-        (_, c: string) =>
-          `\n\0${pres.push(decode(c.replace(/<[^>]+>/g, "")).trim()) - 1}\0\n`,
-      )
-      .replace(/\s+/g, " ")
-      .replace(
-        /<h([1-6])\b[^>]*>/gi,
-        (_, l: string) => "\n" + "#".repeat(+l) + " ",
-      )
-      .replace(/<li\b[^>]*>/gi, "\n- ")
-      .replace(BLOCK_TAG, "\n")
-      .replace(/<\/?(td|th)\b[^>]*>/gi, " ")
-      .replace(/<[^>]+>/g, ""),
-  )
-    .replace(/[ \t]+/g, " ")
-    .replace(/ *\n[\s]*/g, "\n")
-    .replace(/\0(\d+)\0/g, (_, i: string) => "```\n" + pres[+i] + "\n```")
-    .trim();
-  return { text, links: [...links] };
+  for (const r of results.slice(0, limit)) {
+    console.log(`${r.url}\n  ${r.title}\n  ${r.snippet}\n`);
+  }
 }
 
-async function httpPage(url: string): Promise<Page> {
-  const r = await get(url, "text/markdown, text/html;q=0.9, */*;q=0.8");
-  if (!r.ok) console.error(`hint: HTTP ${r.status} from ${r.url}`);
-  const body = await r.text();
-  return /html/.test(r.headers.get("content-type") ?? "")
-    ? htmlToPage(body, r.url)
-    : { text: body, links: [] };
-}
-
-const MAX_LINKS = 100;
-
-async function fetchPage(url: string, max: number): Promise<void> {
-  const ws = await browser();
-  const { text, links }: Page = ws
-    ? JSON.parse(await librewolfEval(ws, url, PAGE_EXTRACT))
-    : await httpPage(url);
-  const body = text.replace(/\n\s*\n+/g, "\n").trim();
-  const shownLinks = max ? links.slice(0, MAX_LINKS) : links;
-  console.log(
-    (max ? body.slice(0, max) : body) +
-      (shownLinks.length
-        ? "\n\n## Links\n" +
-          shownLinks.map(([href, label]) => `${href}  ${label}`).join("\n")
-        : ""),
+async function web_fetch_pages(urls: string[], max: number): Promise<void> {
+  const ws = await browser_open();
+  const settledList = await bidi_eval_tabs(
+    ws,
+    urls.map((url) => ({ url, expression: PAGE_EXTRACT })),
   );
-  if (body.length < 200) {
-    console.error(
-      ws
-        ? "hint: page nearly empty; it may need login. Ask the user to sign in in the agent LibreWolf window, or try another URL."
-        : "hint: page nearly empty; it may need JavaScript or block bots. Retry with fetchPage https://r.jina.ai/<url>, or try another URL.",
+
+  let hadError = false;
+  for (let i = 0; i < urls.length; i++) {
+    const url = urls[i];
+    const settled = settledList[i];
+    if (urls.length > 1) console.log(`=== ${url} ===`);
+
+    if (settled.status === "rejected") {
+      hadError = true;
+      console.error(`error fetching ${url}: ${settled.reason}`);
+      continue;
+    }
+
+    const { text, links }: PageResult = JSON.parse(settled.value);
+    const body = text.replace(/\n\s*\n+/g, "\n").trim();
+    const shownLinks = max ? links.slice(0, MAX_LINKS) : links;
+    console.log(
+      (max ? body.slice(0, max) : body) +
+        (shownLinks.length
+          ? "\n\n## Links\n" +
+            shownLinks.map(([href, label]) => `${href}  ${label}`).join("\n")
+          : ""),
     );
+    if (body.length < 200) {
+      console.error(
+        `hint (${url}): page nearly empty; it may need login. Ask the user to sign in in the agent LibreWolf window, or try another URL.`,
+      );
+    }
+    if (max && body.length > max) {
+      console.error(
+        `hint (${url}): text truncated at ${max} of ${body.length} chars; pass a larger max, or 0 for all and pipe through rg.`,
+      );
+    }
+    if (shownLinks.length < links.length) {
+      console.error(
+        `hint (${url}): showing ${shownLinks.length} of ${links.length} links; pass max=0 for all.`,
+      );
+    }
   }
-  if (max && body.length > max) {
-    console.error(
-      `hint: text truncated at ${max} of ${body.length} chars; pass a larger max, or 0 for all and pipe through rg.`,
-    );
-  }
-  if (shownLinks.length < links.length) {
-    console.error(
-      `hint: showing ${shownLinks.length} of ${links.length} links; pass max=0 for all.`,
-    );
-  }
+  if (hadError) process.exit(1);
 }
 
-if (cmd === "ddgSearch" && arg) await ddgSearch(arg, +(n ?? 8));
-else if (cmd === "fetchPage" && arg) await fetchPage(arg, +(n ?? 20000));
-else {
+const [cmd, ...rest] = process.argv.slice(2);
+
+if (cmd === "ddgSearch" && rest[0]) {
+  const limit = rest[1] !== undefined ? Number(rest[1]) : 8;
+  if (!Number.isInteger(limit) || limit <= 0) {
+    console.error("error: limit must be a positive integer");
+    process.exit(1);
+  }
+  await web_search(rest[0], limit);
+} else if (cmd === "fetchPage" && rest.length >= 1) {
+  let max = 20_000;
+  let urls = rest;
+  if (rest.length >= 2 && /^\d+$/.test(rest[rest.length - 1])) {
+    max = Number(rest[rest.length - 1]);
+    urls = rest.slice(0, -1);
+  }
+  await web_fetch_pages(urls, max);
+} else {
   console.error(
-    "usage: web.ts ddgSearch <query> [limit=8] | web.ts fetchPage <url> [max=20000, 0=all]\n" +
+    "usage: node web.ts ddgSearch <query> [limit=8] | node web.ts fetchPage <url> [url2 ...] [max=20000, 0=all]\n" +
       "ddgSearch: url, title, snippet per result\n" +
-      "fetchPage: visible text (max chars), then '## Links' (url  label, first 100; max=0 for all)",
+      "fetchPage: opens URLs in parallel tabs; visible text (max chars), then '## Links' (url  label, first 100; max=0 for all)",
   );
-  Deno.exit(1);
+  process.exit(1);
 }
